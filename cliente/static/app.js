@@ -222,6 +222,28 @@ async function cargarDocumentos() {
 
 function tarjetaDocumento(d) {
   const nombre = u => (d.nombres && d.nombres[u]) || u;
+
+  // Documento sin cifrar: legible, sin apertura conjunta. Solo se abre y se descarga.
+  if (!d.cifrado) {
+    const abrir = el("button", {
+      class: "btn btn-sm btn-primary",
+      onclick: ev => conCarga(ev.currentTarget, () => abrirDocumento(d.id)),
+    }, el("i", { class: "bi bi-file-earmark-text" }), " Abrir documento");
+
+    return el("div", { class: "col-lg-6" },
+      el("div", { class: "card shadow-sm tarjeta-doc tarjeta-sincifrar h-100" },
+        el("div", { class: "card-body" },
+          el("div", { class: "d-flex justify-content-between" },
+            el("h3", { class: "h6 mb-1" }, d.titulo),
+            el("code", { class: "small" }, d.id)),
+          el("p", { class: "small text-muted mb-2" },
+            `Firmado por ${nombre(d.firmante)} · ${d.creado} UTC`),
+          el("div", { class: "mb-1" },
+            el("span", { class: "badge badge-sincifrar" },
+              el("i", { class: "bi bi-unlock-fill" }), " Sin Cifrar")),
+          el("div", { class: "d-flex flex-wrap gap-2 mt-3" }, abrir))));
+  }
+
   const participantes = d.participantes.map(p => {
     const autorizo = d.autorizaciones.includes(p);
     return el("span", { class: `badge participante me-1 ${autorizo ? "text-bg-success" : "text-bg-secondary"}` },
@@ -266,8 +288,14 @@ async function abrirDocumento(id) {
   const r = await api("POST", `/api/documentos/${encodeURIComponent(id)}/abrir`);
   const url = `/api/documentos/${encodeURIComponent(id)}/archivo`;
   document.getElementById("modal-titulo").textContent = `${r.titulo} (${r.id})`;
-  document.getElementById("modal-verificacion").textContent =
-    "Documento abierto y verificado con éxito.";
+  const verif = document.getElementById("modal-verificacion");
+  if (r.cifrado === false) {
+    verif.className = "alert alert-warning small";
+    verif.textContent = "Documento sin cifrar. Se verificó la firma del abogado; el contenido no es confidencial.";
+  } else {
+    verif.className = "alert alert-success small";
+    verif.textContent = "Documento abierto y verificado con éxito.";
+  }
   document.getElementById("modal-nombre").textContent = r.nombre;
   document.getElementById("modal-tam").textContent = tamLegible(r.tam);
   document.getElementById("modal-descargar").href = url;
@@ -304,22 +332,34 @@ document.getElementById("form-documento").addEventListener("submit", e => {
   const archivo = document.getElementById("doc-archivo").files[0];
   if (!archivo) { alerta("Seleccione un archivo"); return; }
   if (archivo.size > 20 * 1024 * 1024) { alerta("El archivo supera el máximo de 20 MB"); return; }
+  const cifrar = document.getElementById("doc-cifrar").checked;
   conCarga(e.submitter, async () => {
     const datos = new FormData();
     datos.append("id", valor("doc-id"));
     datos.append("titulo", valor("doc-titulo"));
     datos.append("cliente", document.getElementById("doc-cliente").value);
     datos.append("archivo", archivo);
+    datos.append("cifrar", cifrar);
     const r = await apiFormulario("/api/documentos", datos);
     document.getElementById("resultado-documento").replaceChildren(
       el("div", { class: "alert alert-success mb-0" },
-        el("strong", {}, "Documento enviado con éxito."),
+        el("strong", {}, cifrar ? "Documento cifrado y enviado." : "Documento firmado y enviado (sin cifrar)."),
         el("div", { class: "mt-2" }, "Archivo: ", el("strong", {}, r.nombre))));
-    alerta(`Documento ${r.id} protegido y guardado en el servidor.`, "success");
+    alerta(cifrar
+      ? `Documento ${r.id} cifrado y guardado en el servidor.`
+      : `Documento ${r.id} firmado y guardado sin cifrar.`, "success");
     e.target.querySelector("#doc-archivo").value = "";
     sugerirId();
     cargarDocumentos();
   });
+});
+
+// El texto del botón refleja si se va a cifrar o no
+document.getElementById("doc-cifrar").addEventListener("change", e => {
+  const boton = document.getElementById("btn-enviar-doc");
+  boton.replaceChildren(
+    el("i", { class: `bi ${e.target.checked ? "bi-lock" : "bi-pencil-square"}` }),
+    e.target.checked ? " Firmar, cifrar y enviar" : " Firmar y enviar (sin cifrar)");
 });
 
 // ------------------------------------------------------------ Clientes
@@ -361,7 +401,7 @@ const NOMBRES_EVENTO = {
   login_fallido: "Inicio de sesión fallido", documento_creado: "Documento creado",
   consentimiento: "Consentimiento de apertura", aporte: "Fragmento enviado",
   login_contrasena_ok: "Contraseña correcta", login_totp_fallido: "Código TOTP incorrecto",
-  totp_activado: "Autenticador activado",
+  totp_activado: "Autenticador activado", documento_abierto: "Documento abierto (sin cifrar)",
 };
 
 async function cargarBitacora() {

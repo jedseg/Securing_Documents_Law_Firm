@@ -338,9 +338,11 @@ def alta_cliente(e: ClienteEntrada, s: Sesion = Depends(solo_abogado)):
 @app.post("/api/documentos")
 async def proteger_documento(id: str = Form(...), titulo: str = Form(...),
                              cliente: str = Form(...), archivo: UploadFile = File(...),
+                             cifrar: bool = Form(True),
                              s: Sesion = Depends(solo_abogado)):
-    """Firma (Ed25519), cifra (AES-256-GCM), divide la llave (Shamir 2 de 2) y cifra
-    cada fragmento con RSA-OAEP para su dueño. Al servidor solo llega lo cifrado."""
+    """Con cifrar=True: firma (Ed25519), cifra (AES-256-GCM), divide la llave (Shamir 2 de 2)
+    y envuelve cada fragmento con RSA-OAEP. Con cifrar=False: solo firma (Ed25519); el
+    documento queda legible para el servidor y no requiere apertura conjunta."""
     contenido = await archivo.read(paquete.TAM_MAXIMO + 1)
     if not contenido:
         raise HTTPException(400, "El archivo está vacío")
@@ -348,9 +350,16 @@ async def proteger_documento(id: str = Form(...), titulo: str = Form(...),
         raise HTTPException(413, "El archivo supera el máximo de 20 MB")
     nombre = Path(archivo.filename or "documento").name
     tipo = archivo.content_type or "application/octet-stream"
+    documento = paquete.empaquetar(nombre, tipo, contenido)
+
+    if not cifrar:
+        # Solo firmado: integridad y no repudio del abogado, sin confidencialidad
+        firma = cc.firmar(s.privada_ed, documento)
+        srv.subir_documento_sin_cifrar(s.token, id, titulo, cliente, documento, firma)
+        return {"id": id, "nombre": nombre, "sha256": cc.huella(contenido).hex(),
+                "firma": srv.b64(firma), "tam_original": len(contenido), "cifrado": False}
 
     # El nombre y el tipo viajan DENTRO del documento cifrado y firmado
-    documento = paquete.empaquetar(nombre, tipo, contenido)
     publicas = {s.usuario: s.actor.publica_cifrado,
                 cliente: srv.llaves(s.token, cliente)["publica_cifrado"]}
     protegido, envueltos = cc.proteger_para_actores(documento, id, s.privada_ed, t=2,
@@ -364,6 +373,7 @@ async def proteger_documento(id: str = Form(...), titulo: str = Form(...),
         "tam_original": len(contenido),
         "tam_cifrado": len(protegido.paquete_cifrado),
         "fragmentos": {u: len(f) for u, f in envueltos.items()},
+        "cifrado": True,
     }
 
 
@@ -375,8 +385,19 @@ def documentos(s: Sesion = Depends(sesion_lista)):
     return lista
 
 
+def _desempaquetar(documento: bytes, id_documento: str) -> tuple[dict, bytes]:
+    try:
+        return paquete.desempaquetar(documento)
+    except ValueError:
+        # Documentos creados antes de la subida de archivos: eran texto plano
+        return {"nombre": f"{id_documento}.txt", "tipo": "text/plain"}, documento
+
+
 @app.post("/api/documentos/{id_documento}/autorizar")
 def autorizar(id_documento: str, s: Sesion = Depends(sesion_lista)):
+    _, meta = srv.documento(s.token, id_documento)
+    if not meta.get("cifrado", True):
+        raise HTTPException(400, "Este documento no está cifrado; no requiere apertura conjunta")
     # 1. Firma el consentimiento con RSA-PSS (en este equipo)
     consentimiento = rc.crear_consentimiento(s.usuario, id_documento)
     firma = rc.firmar_consentimiento(s.actor.privada_firma, consentimiento)
@@ -395,10 +416,23 @@ def autorizar(id_documento: str, s: Sesion = Depends(sesion_lista)):
 
 @app.post("/api/documentos/{id_documento}/abrir")
 def abrir(id_documento: str, s: Sesion = Depends(sesion_lista)):
-    if id_documento not in s.fragmentos:
-        raise HTTPException(409, "Primero autorice la apertura de este documento")
     protegido, meta = srv.documento(s.token, id_documento)
 
+    # Documento sin cifrar: se verifica la firma Ed25519 del abogado y se muestra
+    if not meta.get("cifrado", True):
+        publica_ed = srv.llaves(s.token, meta["firmante"]).get("publica_ed25519")
+        documento = protegido.paquete_cifrado  # aquí el paquete va en claro (firmado)
+        if not publica_ed or not cc.verificar_firma(publica_ed, documento, protegido.firma):
+            raise HTTPException(422, "La firma digital del abogado no corresponde al documento")
+        encabezado, contenido = _desempaquetar(documento, id_documento)
+        s.abiertos[id_documento] = (encabezado, contenido)
+        return {"id": id_documento, "titulo": meta["titulo"], "firmante": meta["firmante"],
+                "nombre": encabezado["nombre"], "tipo": encabezado["tipo"],
+                "tam": len(contenido), "sha256": cc.huella(contenido).hex(), "cifrado": False}
+
+    # Documento cifrado: apertura conjunta (Shamir)
+    if id_documento not in s.fragmentos:
+        raise HTTPException(409, "Primero autorice la apertura de este documento")
     # Fragmentos: el mío + los que otros me enviaron cifrados para mí
     fragmentos = [s.fragmentos[id_documento]]
     for aporte in srv.aportes_recibidos(s.token, id_documento):
@@ -421,16 +455,12 @@ def abrir(id_documento: str, s: Sesion = Depends(sesion_lista)):
                                  "o el documento cifrado fue alterado en el servidor")
     except ValueError:
         raise HTTPException(422, "La firma digital del abogado no corresponde al documento")
-    try:
-        encabezado, contenido = paquete.desempaquetar(documento)
-    except ValueError:
-        # Documentos creados antes de la subida de archivos: eran texto plano
-        encabezado, contenido = {"nombre": f"{id_documento}.txt", "tipo": "text/plain"}, documento
     # El archivo descifrado solo vive en la memoria de este equipo
+    encabezado, contenido = _desempaquetar(documento, id_documento)
     s.abiertos[id_documento] = (encabezado, contenido)
     return {"id": id_documento, "titulo": meta["titulo"], "firmante": meta["firmante"],
             "nombre": encabezado["nombre"], "tipo": encabezado["tipo"],
-            "tam": len(contenido), "sha256": cc.huella(contenido).hex()}
+            "tam": len(contenido), "sha256": cc.huella(contenido).hex(), "cifrado": True}
 
 
 @app.get("/api/documentos/{id_documento}/archivo")

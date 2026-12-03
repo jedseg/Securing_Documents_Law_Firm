@@ -100,9 +100,10 @@ class DocumentoEntrada(BaseModel):
     id: str = Field(pattern=PATRON_ID)
     titulo: str = Field(min_length=1, max_length=120)
     cliente: str
-    paquete_cifrado: str              # base64: nonce || cifrado || etiqueta
+    paquete_cifrado: str              # base64: cifrado (AES-GCM) o, si no está cifrado, el paquete firmado
     firma: str                        # base64: firma Ed25519
-    fragmentos: dict[str, str]        # usuario -> fragmento cifrado con RSA-OAEP (base64)
+    cifrado: bool = True              # False = documento sin cifrar (solo firmado)
+    fragmentos: dict[str, str] = Field(default_factory=dict)  # usuario -> fragmento RSA-OAEP (base64)
 
 
 class ConsentimientoEntrada(BaseModel):
@@ -225,11 +226,22 @@ def participantes(con, id_documento: str) -> list[str]:
         "SELECT usuario FROM fragmentos WHERE id_documento = ?", (id_documento,))]
 
 
+def acceso(con, doc) -> list[str]:
+    """Quiénes pueden ver el documento: el abogado firmante, el cliente del
+    expediente y (para los cifrados) quienes tienen un fragmento."""
+    usuarios = set(participantes(con, doc["id"]))
+    usuarios.add(doc["firmante"])
+    if doc["cliente"]:
+        usuarios.add(doc["cliente"])
+    return sorted(usuarios)
+
+
 def exigir_participante(con, id_documento: str, usuario: str) -> list[str]:
     validar_id(id_documento)
-    if not con.execute("SELECT 1 FROM documentos WHERE id = ?", (id_documento,)).fetchone():
+    doc = con.execute("SELECT * FROM documentos WHERE id = ?", (id_documento,)).fetchone()
+    if not doc:
         raise HTTPException(404, "Documento no encontrado")
-    lista = participantes(con, id_documento)
+    lista = acceso(con, doc)
     if usuario not in lista:
         raise HTTPException(403, "No participa en este documento")
     return lista
@@ -448,28 +460,41 @@ def subir_documento(entrada: DocumentoEntrada, abogado: dict = Depends(solo_abog
         b64_a_bytes(frag, f"fragmentos[{usuario}]")
     if abogado["debe_cambiar"] or not abogado["publica_ed25519"]:
         raise HTTPException(403, "Cuenta sin llaves registradas")
-    if set(entrada.fragmentos) != {abogado["usuario"], entrada.cliente}:
-        raise HTTPException(400, "Debe haber un fragmento para el abogado y otro para el cliente")
+
+    if entrada.cifrado:
+        # Apertura conjunta: un fragmento de la llave AES para el abogado y otro para el cliente
+        if set(entrada.fragmentos) != {abogado["usuario"], entrada.cliente}:
+            raise HTTPException(400, "Debe haber un fragmento para el abogado y otro para el cliente")
+        t, n = 2, 2
+    else:
+        # Sin cifrar: el documento va firmado (Ed25519) pero legible; no hay fragmentos
+        if entrada.fragmentos:
+            raise HTTPException(400, "Un documento sin cifrar no lleva fragmentos")
+        t, n = 0, 0
 
     with db.conexion() as con:
         cliente = con.execute("SELECT * FROM usuarios WHERE usuario = ?", (entrada.cliente,)).fetchone()
         if not cliente or cliente["abogado"] != abogado["usuario"]:
             raise HTTPException(403, "Ese cliente no pertenece a este abogado")
-        if not cliente["publica_cifrado"]:
+        # Solo los cifrados necesitan la llave pública del cliente (para envolver su fragmento)
+        if entrada.cifrado and not cliente["publica_cifrado"]:
             raise HTTPException(409, "El cliente aún no activa su cuenta")
         if con.execute("SELECT 1 FROM documentos WHERE id = ?", (entrada.id,)).fetchone():
             raise HTTPException(409, "Ya existe un documento con ese ID")
 
         ruta = db.guardar_archivo(entrada.id, paquete)
         con.execute(
-            "INSERT INTO documentos (id, firmante, titulo, firma, t, n, archivo) "
-            "VALUES (?, ?, ?, ?, 2, 2, ?)",
-            (entrada.id, abogado["usuario"], entrada.titulo, entrada.firma, str(ruta)))
-        con.executemany(
-            "INSERT INTO fragmentos (id_documento, usuario, fragmento_cifrado) VALUES (?, ?, ?)",
-            [(entrada.id, usuario, frag) for usuario, frag in entrada.fragmentos.items()])
+            "INSERT INTO documentos (id, firmante, titulo, firma, t, n, archivo, cifrado, cliente) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (entrada.id, abogado["usuario"], entrada.titulo, entrada.firma, t, n, str(ruta),
+             int(entrada.cifrado), entrada.cliente))
+        if entrada.cifrado:
+            con.executemany(
+                "INSERT INTO fragmentos (id_documento, usuario, fragmento_cifrado) VALUES (?, ?, ?)",
+                [(entrada.id, usuario, frag) for usuario, frag in entrada.fragmentos.items()])
+        detalle = f"cliente: {entrada.cliente}" + ("" if entrada.cifrado else " · sin cifrar")
         db.registrar_evento(con, "documento_creado", usuario=abogado["usuario"],
-                            id_documento=entrada.id, detalle=f"cliente: {entrada.cliente}")
+                            id_documento=entrada.id, detalle=detalle)
     return {"id": entrada.id}
 
 
@@ -483,17 +508,23 @@ def nombres(con, usuarios: list[str]) -> dict[str, str]:
 @app.get("/documentos")
 def mis_documentos(u: dict = Depends(usuario_actual)):
     with db.conexion() as con:
+        # El usuario ve un documento si tiene un fragmento (cifrados) o si es el
+        # abogado firmante o el cliente del expediente (incluye los no cifrados).
         filas = con.execute(
-            "SELECT d.id, d.titulo, d.firmante, d.t, d.n, d.creado FROM documentos d "
-            "JOIN fragmentos f ON f.id_documento = d.id WHERE f.usuario = ? "
-            "ORDER BY d.creado DESC", (u["usuario"],)).fetchall()
+            "SELECT DISTINCT d.* FROM documentos d "
+            "LEFT JOIN fragmentos f ON f.id_documento = d.id "
+            "WHERE f.usuario = ? OR d.firmante = ? OR d.cliente = ? "
+            "ORDER BY d.creado DESC", (u["usuario"], u["usuario"], u["usuario"])).fetchall()
         resultado = []
         for f in filas:
-            doc = dict(f)
-            doc["participantes"] = participantes(con, f["id"])
-            doc["autorizaciones"] = autorizaciones_vigentes(con, f["id"])
-            doc["nombres"] = nombres(con, doc["participantes"])
-            resultado.append(doc)
+            acc = acceso(con, f)
+            resultado.append({
+                "id": f["id"], "titulo": f["titulo"], "firmante": f["firmante"],
+                "t": f["t"], "n": f["n"], "creado": f["creado"], "cifrado": bool(f["cifrado"]),
+                "participantes": acc,
+                "autorizaciones": autorizaciones_vigentes(con, f["id"]),
+                "nombres": nombres(con, acc),
+            })
     return resultado
 
 
@@ -504,9 +535,14 @@ def obtener_documento(id_documento: str, u: dict = Depends(usuario_actual)):
         doc = con.execute("SELECT * FROM documentos WHERE id = ?", (id_documento,)).fetchone()
         autorizaciones = autorizaciones_vigentes(con, id_documento)
         nombres_lista = nombres(con, lista)
+        # Un documento sin cifrar se entrega aquí mismo (legible): se deja constancia
+        if not doc["cifrado"]:
+            db.registrar_evento(con, "documento_abierto", usuario=u["usuario"],
+                                id_documento=id_documento, detalle="descarga de documento sin cifrar")
     return {
         "id": doc["id"], "titulo": doc["titulo"], "firmante": doc["firmante"],
         "firma": doc["firma"], "t": doc["t"], "n": doc["n"], "creado": doc["creado"],
+        "cifrado": bool(doc["cifrado"]),
         "participantes": lista, "autorizaciones": autorizaciones, "nombres": nombres_lista,
         "paquete_cifrado": base64.b64encode(db.leer_archivo(id_documento)).decode(),
     }

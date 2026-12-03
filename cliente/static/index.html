@@ -247,8 +247,17 @@
                            accept=".pdf,.doc,.docx,.odt,.txt,.png,.jpg,.jpeg,.xlsx">
                     <div class="form-text">PDF, Word, imagen.</div>
                   </div>
+                  <div class="col-12">
+                    <div class="form-check form-switch">
+                      <input class="form-check-input" type="checkbox" role="switch" id="doc-cifrar" checked>
+                      <label class="form-check-label" for="doc-cifrar">Cifrar documento</label>
+                    </div>
+                    <div class="form-text">Activado: confidencial, con apertura conjunta (cliente y abogado).
+                      Desactivado: el documento se guarda sin cifrar; el servidor podrá leerlo y cualquiera
+                      de las dos partes podrá abrirlo sin la autorización del otro.</div>
+                  </div>
                 </div>
-                <button class="btn btn-primary mt-3" type="submit"><i class="bi bi-lock"></i> Firmar, cifrar y enviar</button>
+                <button id="btn-enviar-doc" class="btn btn-primary mt-3" type="submit"><i class="bi bi-lock"></i> Firmar, cifrar y enviar</button>
               </form>
               <div id="resultado-documento" class="mt-3 small"></div>
             </div></div>

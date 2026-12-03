@@ -25,7 +25,10 @@ body { background: #f5f4ef; }
 .badge-cliente { background: #5b8def; }
 
 .tarjeta-doc { border-left: 4px solid var(--azul); }
+.tarjeta-sincifrar { border-left-color: var(--dorado); }
 .participante { font-size: .85rem; }
+
+.badge-sincifrar { background: var(--dorado); color: #1a1a1a; }
 
 .documento-texto {
   white-space: pre-wrap;

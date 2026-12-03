@@ -47,9 +47,11 @@ CREATE TABLE IF NOT EXISTS documentos (
     firmante   TEXT NOT NULL REFERENCES usuarios(usuario),
     titulo     TEXT NOT NULL,
     firma      TEXT NOT NULL,                -- firma Ed25519 en base64
-    t          INTEGER NOT NULL,
-    n          INTEGER NOT NULL,
-    archivo    TEXT NOT NULL,                -- ruta del .bin en el almacén
+    t          INTEGER NOT NULL,             -- fragmentos Shamir necesarios (0 si no está cifrado)
+    n          INTEGER NOT NULL,             -- fragmentos repartidos (0 si no está cifrado)
+    archivo    TEXT NOT NULL,                -- ruta del archivo en el almacén
+    cifrado    INTEGER NOT NULL DEFAULT 1,   -- 1 = AES-256-GCM + Shamir; 0 = solo firmado (legible)
+    cliente    TEXT REFERENCES usuarios(usuario),  -- cliente del expediente (acceso de docs sin cifrar)
     creado     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -92,16 +94,29 @@ def iniciar() -> None:
     with conexion() as con:
         con.executescript(ESQUEMA)
         # Bases de datos creadas antes del MFA: se agregan las columnas de TOTP
-        existentes = {c["name"] for c in con.execute("PRAGMA table_info(usuarios)")}
-        for columna, tipo in COLUMNAS_TOTP.items():
-            if columna not in existentes:
-                con.execute(f"ALTER TABLE usuarios ADD COLUMN {columna} {tipo}")
+        migrar(con, "usuarios", COLUMNAS_TOTP)
+        # Bases de datos creadas antes de la opción "sin cifrar"
+        migrar(con, "documentos", COLUMNAS_DOCUMENTOS)
+
+
+def migrar(con, tabla: str, columnas: dict[str, str]) -> None:
+    """Agrega columnas nuevas a una tabla existente sin borrar los datos."""
+    existentes = {c["name"] for c in con.execute(f"PRAGMA table_info({tabla})")}
+    for columna, tipo in columnas.items():
+        if columna not in existentes:
+            con.execute(f"ALTER TABLE {tabla} ADD COLUMN {columna} {tipo}")
 
 
 COLUMNAS_TOTP = {
     "totp_secreto": "BLOB",
     "totp_activo": "INTEGER NOT NULL DEFAULT 0",
     "totp_ultimo_paso": "INTEGER NOT NULL DEFAULT 0",
+}
+
+# Los documentos que ya existían quedan como cifrados (1): siguen funcionando igual.
+COLUMNAS_DOCUMENTOS = {
+    "cifrado": "INTEGER NOT NULL DEFAULT 1",
+    "cliente": "TEXT",
 }
 
 

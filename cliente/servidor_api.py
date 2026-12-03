@@ -157,9 +157,17 @@ def llaves(token, usuario) -> dict:
 def subir_documento(token, protegido: cc.DocumentoProtegido, titulo: str, cliente: str,
                     envueltos: dict[str, bytes]) -> None:
     _pedir("POST", "/documentos", token, json={
-        "id": protegido.id_documento, "titulo": titulo, "cliente": cliente,
+        "id": protegido.id_documento, "titulo": titulo, "cliente": cliente, "cifrado": True,
         "paquete_cifrado": b64(protegido.paquete_cifrado), "firma": b64(protegido.firma),
         "fragmentos": {u: b64(f) for u, f in envueltos.items()}})
+
+
+def subir_documento_sin_cifrar(token, id_documento: str, titulo: str, cliente: str,
+                               paquete_firmado: bytes, firma: bytes) -> None:
+    """El documento va FIRMADO (Ed25519) pero no cifrado: el servidor podrá leerlo."""
+    _pedir("POST", "/documentos", token, json={
+        "id": id_documento, "titulo": titulo, "cliente": cliente, "cifrado": False,
+        "paquete_cifrado": b64(paquete_firmado), "firma": b64(firma), "fragmentos": {}})
 
 
 def mis_documentos(token) -> list[dict]:
